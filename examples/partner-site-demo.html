@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Example Partner Website — Universal Dialer SDK Integration</title>
+  <script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
+  <!-- Load our drop-in browser SDK hosted by the Universal Dialer API -->
+  <script src="/sdk/universal-dialer.js"></script>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 760px; margin: 32px auto; padding: 0 16px; color: #111827; }
+    .note { background: #eff6ff; border: 1px solid #bfdbfe; padding: 12px 14px; border-radius: 8px; margin-bottom: 18px; font-size: 14px; }
+    .card { border: 1px solid #e5e7eb; border-radius: 10px; padding: 16px; margin-bottom: 16px; }
+    input, textarea { width: 100%; box-sizing: border-box; padding: 8px; margin: 6px 0 12px; border: 1px solid #d1d5db; border-radius: 6px; }
+    button { padding: 8px 14px; border: 0; border-radius: 6px; background: #2563eb; color: #fff; font-weight: 600; cursor: pointer; margin-right: 6px; }
+    button.stop { background: #dc2626; }
+    button.resume { background: #d97706; }
+    .code-box { font-size: 32px; font-weight: 800; letter-spacing: 8px; padding: 12px; text-align: center; background: #f3f4f6; border-radius: 8px; }
+    pre { background: #0f172a; color: #e2e8f0; padding: 12px; border-radius: 8px; max-height: 240px; overflow: auto; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <h1>Example Partner Website</h1>
+  <div class="note">
+    <strong>Reference integration only</strong> (not our product UI). This simulates any third-party
+    website (e.g. Vidyaloans, a CRM, or an ERP) connecting to our <strong>Universal Dialer Flutter App</strong>
+    via <code>/sdk/universal-dialer.js</code> and a 6-digit pairing code.
+  </div>
+
+  <div class="card">
+    <h3>1. Connect using a Partner Web Token (minted by the partner's backend)</h3>
+    <label>Dialer API Server URL</label>
+    <input id="server" value="">
+    <label>Web Session Token (from partner backend calling <code>POST /pairing/create</code>)</label>
+    <input id="token" placeholder="Paste webAccessToken or user JWT">
+    <button onclick="connectSdk()">Connect SDK &amp; Show Pairing Code</button>
+    <div id="pairBox" style="display:none;margin-top:12px;">
+      <div>Enter this code in the <strong>Universal Dialer Flutter App</strong>:</div>
+      <div id="pairCode" class="code-box">------</div>
+    </div>
+    <p id="status">Not connected</p>
+  </div>
+
+  <div class="card">
+    <h3>2. Trigger Calling from This Partner Website</h3>
+    <label>Customer Phone Numbers (one per line)</label>
+    <textarea id="phones" rows="4">+919876543210
++919876543211</textarea>
+    <button onclick="startNew()">Create &amp; Start Calling</button>
+    <button class="stop" onclick="stopNow()">Stop (Hard Hangup)</button>
+    <button class="resume" onclick="resumeNow()">Manual Resume</button>
+  </div>
+
+  <pre id="log"></pre>
+
+  <script>
+    const $ = id => document.getElementById(id);
+    $('server').value = location.origin;
+    let dialer = null;
+    let campaignId = null;
+
+    function log(msg) {
+      $('log').textContent = `[${new Date().toLocaleTimeString()}] ${msg}\n` + $('log').textContent;
+    }
+
+    async function connectSdk() {
+      try {
+        dialer = UniversalDialer.create({
+          serverUrl: $('server').value.trim(),
+          webAccessToken: $('token').value.trim(),
+        });
+        dialer.on('sessionStatus', s => {
+          $('status').textContent = `Web: ${s.webConnected ? 'ON' : 'OFF'} | Mobile App: ${s.mobileConnected ? 'ON' : 'OFF'}`;
+        });
+        dialer.on('paired', p => {
+          log(`Mobile app paired! device=${p.deviceLabel}`);
+        });
+        dialer.on('campaignState', c => log(`Campaign -> ${c.status} (${c.stopReason || 'ok'})`));
+        dialer.on('callUpdate', u => log(`Call ${u.phoneMasked || u.contactId} -> ${u.status}`));
+        dialer.on('hangup', h => log(`HARD HANGUP: ${h.reason}`));
+        dialer.connect();
+
+        const pair = await dialer.requestPairingCode('Example Partner Site');
+        $('pairCode').textContent = pair.code;
+        $('pairBox').style.display = 'block';
+        log(`Pairing code created: ${pair.code}`);
+      } catch (e) {
+        log('Error: ' + e.message);
+      }
+    }
+
+    async function startNew() {
+      try {
+        const phones = $('phones').value.split(/\s+/).filter(Boolean);
+        const camp = await dialer.createCampaign({ name: 'Partner Demo Campaign', phones, consentSource: 'partner_crm' });
+        campaignId = camp.id;
+        log(`Created campaign ${campaignId}`);
+        await dialer.startCampaign(campaignId);
+        log('Started sequential calling');
+      } catch (e) { log('Error: ' + e.message); }
+    }
+
+    async function stopNow() {
+      if (!campaignId) return;
+      try { await dialer.stopCampaign(campaignId); log('Stop requested (hard hangup)'); }
+      catch (e) { log('Error: ' + e.message); }
+    }
+
+    async function resumeNow() {
+      if (!campaignId) return;
+      try { await dialer.resumeCampaign(campaignId, { retryInterrupted: false }); log('Campaign resumed'); }
+      catch (e) { log('Error: ' + e.message); }
+    }
+  </script>
+</body>
+</html>
