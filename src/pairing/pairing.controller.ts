@@ -86,6 +86,7 @@ export class PairingController {
       agentEmail?: string;
       agentName?: string;
       agentPhone?: string;
+      agentRole?: UserRole;
       expiresInSeconds?: number;
     },
   ) {
@@ -100,14 +101,29 @@ export class PairingController {
     let webAccessToken: string | undefined;
 
     if (auth.kind === 'api_key') {
-      if (!body.agentEmail?.trim() || !body.agentPhone?.trim()) {
+      if (!body.agentPhone?.trim()) {
         throw new BadRequestException(
-          'When calling /pairing/create with an API key, agentEmail and agentPhone are required',
+          'When calling /pairing/create with an API key, agentPhone is required',
         );
       }
-      const email = body.agentEmail.trim().toLowerCase();
       const phone = protectPhone(body.agentPhone);
       if (!phone) throw new BadRequestException('Invalid agentPhone');
+
+      // Validate optional role supplied by the trusted partner backend.
+      const allowedRoles: UserRole[] = ['admin', 'manager', 'agent'];
+      let requestedRole: UserRole | undefined;
+      if (body.agentRole !== undefined) {
+        if (!allowedRoles.includes(body.agentRole)) {
+          throw new BadRequestException(`agentRole must be one of: ${allowedRoles.join(', ')}`);
+        }
+        requestedRole = body.agentRole;
+      }
+
+      // Support phone-only OTP users when agentEmail is omitted.
+      const hasEmail = Boolean(body.agentEmail?.trim());
+      const email = hasEmail
+        ? body.agentEmail!.trim().toLowerCase()
+        : `${phone.e164.replace(/\D/g, '')}@phone.local`;
 
       const existing = await this.db.query<{
         id: string;
@@ -115,15 +131,24 @@ export class PairingController {
         name: string;
         role: UserRole;
       }>(
-        'select id, email, name, role from users where company_id = $1 and lower(email) = $2',
-        [auth.companyId, email],
+        `select id, email, name, role from users
+         where company_id = $1 and (lower(email) = $2 or phone_hash = $3)
+         order by (lower(email) = $2) desc
+         limit 1`,
+        [auth.companyId, email, phone.hash],
       );
 
       if (existing.rows[0]) {
         userId = existing.rows[0].id;
         userEmail = existing.rows[0].email;
         userName = existing.rows[0].name;
-        userRole = existing.rows[0].role;
+        userRole = requestedRole ?? existing.rows[0].role;
+        if (requestedRole && requestedRole !== existing.rows[0].role) {
+          await this.db.query(
+            'update users set role = $2, updated_at = now() where id = $1',
+            [userId, requestedRole],
+          );
+        }
       } else {
         const randomPassword = crypto.randomBytes(24).toString('base64url');
         const created = await this.db.query<{
@@ -134,16 +159,17 @@ export class PairingController {
         }>(
           `insert into users
              (company_id, email, name, phone_encrypted, phone_hash, phone_masked, password_hash, role)
-           values ($1, $2, $3, $4, $5, $6, $7, 'agent')
+           values ($1, $2, $3, $4, $5, $6, $7, $8)
            returning id, email, name, role`,
           [
             auth.companyId,
             email,
-            body.agentName?.trim() || email.split('@')[0],
+            body.agentName?.trim() || (hasEmail ? email.split('@')[0] : phone.masked),
             phone.encrypted,
             phone.hash,
             phone.masked,
             hashPassword(randomPassword),
+            requestedRole ?? 'agent',
           ],
         );
         userId = created.rows[0].id;
