@@ -50,13 +50,21 @@ export class SessionsGateway implements OnGatewayInit, OnGatewayConnection, OnGa
 
   async handleConnection(@ConnectedSocket() socket: Socket) {
     try {
+      const queryToken = socket.handshake.query?.token;
       const token =
-        typeof socket.handshake.auth?.token === 'string'
-          ? socket.handshake.auth.token
-          : typeof socket.handshake.headers.authorization === 'string'
-            ? socket.handshake.headers.authorization.replace(/^Bearer\s+/i, '')
-            : '';
+        typeof socket.handshake.auth?.token === 'string' && socket.handshake.auth.token.trim()
+          ? socket.handshake.auth.token.trim()
+          : typeof socket.handshake.headers.authorization === 'string' &&
+              socket.handshake.headers.authorization.trim()
+            ? socket.handshake.headers.authorization.replace(/^Bearer\s+/i, '').trim()
+            : typeof queryToken === 'string' && queryToken.trim()
+              ? queryToken.trim()
+              : Array.isArray(queryToken) && typeof queryToken[0] === 'string'
+                ? queryToken[0].trim()
+                : '';
       if (!token) {
+        this.logger.warn(`Rejected WebSocket ${socket.id}: missing token`);
+        socket.emit('auth_error', { message: 'Missing auth token' });
         socket.disconnect(true);
         return;
       }
@@ -65,6 +73,8 @@ export class SessionsGateway implements OnGatewayInit, OnGatewayConnection, OnGa
       // never trusted from client handshake fields.
       const auth = await resolveUserAuth(this.db, token);
       if (!auth.userId || !auth.sessionId || !auth.deviceType) {
+        this.logger.warn(`Rejected WebSocket ${socket.id}: incomplete session context`);
+        socket.emit('auth_error', { message: 'Incomplete session context' });
         socket.disconnect(true);
         return;
       }
@@ -87,7 +97,9 @@ export class SessionsGateway implements OnGatewayInit, OnGatewayConnection, OnGa
         sessions: status,
       });
     } catch (err) {
-      this.logger.warn(`Rejected WebSocket connection: ${String(err)}`);
+      const msg = err instanceof Error ? err.message : String(err);
+      this.logger.warn(`Rejected WebSocket ${socket.id}: ${msg}`);
+      socket.emit('auth_error', { message: msg });
       socket.disconnect(true);
     }
   }
