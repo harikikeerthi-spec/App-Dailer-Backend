@@ -18,10 +18,18 @@ import { DatabaseService } from '../database/database.service';
 import { SessionLeaseService } from '../sessions/session-lease.service';
 import { deviceRoom, RealtimeBusService, userRoom } from './realtime-bus.service';
 
+const socketCorsOrigin =
+  CONFIG.corsOrigin === '*'
+    ? true
+    : CONFIG.corsOrigin
+        .split(',')
+        .map(s => s.trim())
+        .filter(Boolean);
+
 @WebSocketGateway({
-  cors: { origin: CONFIG.corsOrigin || '*' },
+  cors: { origin: socketCorsOrigin, credentials: true },
   pingInterval: 5000,
-  pingTimeout: 5000,
+  pingTimeout: 10000,
 })
 export class SessionsGateway implements OnGatewayInit, OnGatewayConnection, OnGatewayDisconnect {
   private readonly logger = new Logger(SessionsGateway.name);
