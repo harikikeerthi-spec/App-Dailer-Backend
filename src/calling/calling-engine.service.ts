@@ -13,7 +13,6 @@ import { AuditService } from '../audit/audit.service';
 import {
   buildS3CallRecord,
   formatCallDateTime,
-  generateRecordingFilename,
 } from '../common/call-record';
 import { decryptSecret } from '../common/crypto';
 import {
@@ -1189,8 +1188,9 @@ export class CallingEngineService implements OnModuleInit, OnModuleDestroy {
     let recordingKey: string | null = null;
     if (recordingUrl) {
       const { date } = formatCallDateTime(info.started_at, timezone);
-      filename = generateRecordingFilename('mp3');
-      recordingKey = await this.s3.downloadAndUploadRecording(date, filename, recordingUrl);
+      const uploaded = await this.s3.downloadAndUploadRecording(date, recordingUrl);
+      filename = uploaded.filename;
+      recordingKey = uploaded.key;
     }
 
     const record = buildS3CallRecord({
@@ -1203,7 +1203,7 @@ export class CallingEngineService implements OnModuleInit, OnModuleDestroy {
       timezone,
     });
 
-    const idKey = filename ? filename.replace(/\.mp3$/i, '') : info.id;
+    const idKey = filename ? filename.replace(/\.[^.]+$/, '') : info.id;
     const metadataKey = await this.s3.uploadCallMetadata(record, idKey);
 
     await this.writeCallLog(
@@ -1257,8 +1257,9 @@ export class CallingEngineService implements OnModuleInit, OnModuleDestroy {
 
     const timezone = info.timezone || 'Asia/Kolkata';
     const { date } = formatCallDateTime(info.started_at, timezone);
-    const filename = generateRecordingFilename('mp3');
-    const recordingKey = await this.s3.downloadAndUploadRecording(date, filename, recordingUrl);
+    const uploaded = await this.s3.downloadAndUploadRecording(date, recordingUrl);
+    const filename = uploaded.filename;
+    const recordingKey = uploaded.key;
 
     const record = buildS3CallRecord({
       name: info.contact_name || 'Unknown',
@@ -1269,7 +1270,7 @@ export class CallingEngineService implements OnModuleInit, OnModuleDestroy {
       filename,
       timezone,
     });
-    const metadataKey = await this.s3.uploadCallMetadata(record, filename.replace(/\.mp3$/i, ''));
+    const metadataKey = await this.s3.uploadCallMetadata(record, filename.replace(/\.[^.]+$/, ''));
 
     await this.writeCallLog(
       info.company_id,

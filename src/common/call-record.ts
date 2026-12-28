@@ -46,11 +46,64 @@ export function formatDurationHms(totalSeconds: number): string {
 }
 
 /**
- * Generates a unique random recording filename ending with `.mp3` (e.g. `a8f3...c91d.mp3`).
+ * Generates a unique random recording filename base (without extension).
+ */
+export function generateRecordingId(): string {
+  return crypto.randomBytes(12).toString('hex');
+}
+
+/**
+ * Generates a unique random recording filename ending with the given extension (e.g. `a8f3...c91d.wav`).
  */
 export function generateRecordingFilename(ext = 'mp3'): string {
   const cleanExt = ext.replace(/[^a-z0-9]/gi, '').toLowerCase() || 'mp3';
-  return `${crypto.randomBytes(12).toString('hex')}.${cleanExt}`;
+  return `${generateRecordingId()}.${cleanExt}`;
+}
+
+const MIME_TO_EXT: Record<string, string> = {
+  'audio/mpeg': 'mp3',
+  'audio/mp3': 'mp3',
+  'audio/wav': 'wav',
+  'audio/x-wav': 'wav',
+  'audio/wave': 'wav',
+  'audio/mp4': 'm4a',
+  'audio/x-m4a': 'm4a',
+  'audio/m4a': 'm4a',
+  'audio/aac': 'aac',
+  'audio/ogg': 'ogg',
+  'audio/opus': 'opus',
+  'audio/amr': 'amr',
+  'audio/flac': 'flac',
+  'audio/webm': 'webm',
+  'audio/3gpp': '3gp',
+};
+
+const KNOWN_AUDIO_EXTS = new Set(Object.values(MIME_TO_EXT));
+
+/**
+ * Detects the audio file extension from either the recording URL or HTTP Content-Type header.
+ * Supports mp3, wav, m4a, aac, ogg, opus, amr, flac, webm, 3gp (falls back to `mp3`).
+ */
+export function detectAudioExtension(sourceUrl?: string | null, contentType?: string | null): string {
+  if (contentType) {
+    const mime = contentType.split(';')[0].trim().toLowerCase();
+    if (MIME_TO_EXT[mime]) return MIME_TO_EXT[mime];
+  }
+  if (sourceUrl) {
+    try {
+      const pathname = new URL(sourceUrl).pathname;
+      const match = pathname.match(/\.([a-z0-9]{2,5})$/i);
+      if (match) {
+        const ext = match[1].toLowerCase();
+        if (KNOWN_AUDIO_EXTS.has(ext)) return ext;
+        if (ext) return ext;
+      }
+    } catch {
+      const match = sourceUrl.split('?')[0].match(/\.([a-z0-9]{2,5})$/i);
+      if (match) return match[1].toLowerCase();
+    }
+  }
+  return 'mp3';
 }
 
 /**

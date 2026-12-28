@@ -33,6 +33,7 @@ const {
   formatCallDateTime,
   formatDurationHms,
   generateRecordingFilename,
+  detectAudioExtension,
   buildS3CallRecord,
 } = require('../dist/common/call-record');
 
@@ -205,4 +206,11 @@ test('S3 call record formats IST 24h time, DD-MM-YYYY date, HH:MM:SS duration, a
     date: '27-12-2026',
     filename,
   });
+
+  // Any audio format is detected and preserved (wav, m4a, ogg, amr, etc.)
+  assert.equal(detectAudioExtension('https://cdn.example.com/rec/123.wav', null), 'wav');
+  assert.equal(detectAudioExtension('https://cdn.example.com/rec/123.m4a?sig=x', null), 'm4a');
+  assert.equal(detectAudioExtension('https://cdn.example.com/rec/123', 'audio/ogg; codecs=opus'), 'ogg');
+  assert.equal(detectAudioExtension('https://cdn.example.com/rec/123', 'audio/mp4'), 'm4a');
+  assert.equal(detectAudioExtension('https://cdn.example.com/rec/123.amr', 'application/octet-stream'), 'amr');
 });

@@ -1,6 +1,10 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
-import { S3CallRecord } from '../common/call-record';
+import {
+  detectAudioExtension,
+  generateRecordingFilename,
+  S3CallRecord,
+} from '../common/call-record';
 import { CONFIG } from '../config/env';
 
 @Injectable()
@@ -76,23 +80,24 @@ export class S3StorageService {
 
   async downloadAndUploadRecording(
     dateFolder: string,
-    filename: string,
     sourceUrl: string,
-  ): Promise<string | null> {
-    if (!this.client) return null;
+  ): Promise<{ key: string | null; filename: string; contentType: string }> {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 30_000);
     try {
       const res = await fetch(sourceUrl, { signal: controller.signal });
       if (!res.ok) throw new Error(`Recording download failed: HTTP ${res.status}`);
       const arrayBuf = await res.arrayBuffer();
-      const contentType = res.headers.get('content-type') || 'audio/mpeg';
-      return await this.uploadRecordingBuffer(
+      const contentType = res.headers.get('content-type') || 'application/octet-stream';
+      const ext = detectAudioExtension(sourceUrl, contentType);
+      const filename = generateRecordingFilename(ext);
+      const key = await this.uploadRecordingBuffer(
         dateFolder,
         filename,
         Buffer.from(arrayBuf),
         contentType,
       );
+      return { key, filename, contentType };
     } finally {
       clearTimeout(timeout);
     }
