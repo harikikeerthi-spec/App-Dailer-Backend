@@ -69,7 +69,7 @@ export function loadConfig(): AppConfig {
     heartbeatTtlSeconds: Math.max(5, num(process.env.HEARTBEAT_TTL_SECONDS, 15)),
     disconnectGraceSeconds: Math.max(3, num(process.env.DISCONNECT_GRACE_SECONDS, 10)),
     awsRegion: (process.env.AWS_REGION || 'ap-south-1').trim(),
-    awsS3Bucket: (process.env.AWS_S3_BUCKET || '').trim(),
+    awsS3Bucket: (process.env.AWS_S3_BUCKET || process.env.AWS_S3_BUCKET_NAME || '').trim(),
     awsS3Prefix: (process.env.AWS_S3_PREFIX || 'calls/').trim().replace(/^\/+|\/+$/g, '') + '/',
     awsAccessKeyId: (process.env.AWS_ACCESS_KEY_ID || '').trim(),
     awsSecretAccessKey: (process.env.AWS_SECRET_ACCESS_KEY || '').trim(),
