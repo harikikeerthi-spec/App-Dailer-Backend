@@ -10,6 +10,11 @@ import {
 } from '@nestjs/common';
 import { CONFIG } from '../config/env';
 import { AuditService } from '../audit/audit.service';
+import {
+  buildS3CallRecord,
+  formatCallDateTime,
+  generateRecordingFilename,
+} from '../common/call-record';
 import { decryptSecret } from '../common/crypto';
 import {
   canResumeCampaign,
@@ -32,6 +37,7 @@ import {
 import { DatabaseService } from '../database/database.service';
 import { RealtimeBusService } from '../realtime/realtime-bus.service';
 import { PairStatus, SessionLeaseService } from '../sessions/session-lease.service';
+import { S3StorageService } from '../storage/s3.service';
 import { WebhooksService } from '../webhooks/webhooks.service';
 import { CALLING_PROVIDER, CallingProvider } from './calling-provider.interface';
 import { MockProvider } from './mock.provider';
@@ -93,6 +99,7 @@ export class CallingEngineService implements OnModuleInit, OnModuleDestroy {
     private readonly realtime: RealtimeBusService,
     private readonly audit: AuditService,
     private readonly webhooks: WebhooksService,
+    private readonly s3: S3StorageService,
     @Inject(CALLING_PROVIDER) private readonly provider: CallingProvider,
   ) {}
 
@@ -1129,6 +1136,152 @@ export class CallingEngineService implements OnModuleInit, OnModuleDestroy {
     if (row.campaign_status === 'running' && nextStatus !== 'interrupted') {
       this.scheduleNextCall(row.campaign_id, Math.max(0, row.wrap_up_seconds) * 1000);
     }
+
+    // Best-effort upload of call metadata JSON (and recording .mp3 if provider supplies recordingUrl) to S3.
+    const recordingUrl =
+      typeof raw?.recordingUrl === 'string' && raw.recordingUrl.trim()
+        ? raw.recordingUrl.trim()
+        : typeof raw?.recording_url === 'string' && raw.recording_url.trim()
+          ? raw.recording_url.trim()
+          : null;
+    this.syncCallRecordToS3(row.id, durationSeconds, recordingUrl).catch(err =>
+      this.logger.warn(`S3 sync failed for attempt ${row.id}: ${String(err)}`),
+    );
+  }
+
+  private async syncCallRecordToS3(
+    attemptId: string,
+    durationSeconds: number,
+    recordingUrl: string | null,
+  ): Promise<void> {
+    if (!this.s3.isEnabled()) return;
+
+    const meta = await this.db.query<{
+      id: string;
+      company_id: string;
+      campaign_id: string;
+      contact_id: string;
+      started_at: Date;
+      duration_seconds: number;
+      contact_name: string | null;
+      customer_phone_encrypted: string;
+      agent_phone_encrypted: string;
+      timezone: string;
+    }>(
+      `select a.id, a.company_id, a.campaign_id, a.contact_id, a.started_at, a.duration_seconds,
+              ct.name as contact_name, ct.phone_encrypted as customer_phone_encrypted,
+              c.agent_phone_encrypted, co.timezone
+       from call_attempts a
+       join contacts ct on ct.id = a.contact_id
+       join campaigns c on c.id = a.campaign_id
+       join companies co on co.id = a.company_id
+       where a.id = $1`,
+      [attemptId],
+    );
+    const info = meta.rows[0];
+    if (!info) return;
+
+    const dialer = decryptSecret(info.agent_phone_encrypted);
+    const recipient = decryptSecret(info.customer_phone_encrypted);
+    const timezone = info.timezone || 'Asia/Kolkata';
+
+    let filename: string | null = null;
+    let recordingKey: string | null = null;
+    if (recordingUrl) {
+      const { date } = formatCallDateTime(info.started_at, timezone);
+      filename = generateRecordingFilename('mp3');
+      recordingKey = await this.s3.downloadAndUploadRecording(date, filename, recordingUrl);
+    }
+
+    const record = buildS3CallRecord({
+      name: info.contact_name || 'Unknown',
+      dialer,
+      recipient,
+      startedAt: info.started_at,
+      durationSeconds: Math.max(durationSeconds, info.duration_seconds || 0),
+      filename,
+      timezone,
+    });
+
+    const idKey = filename ? filename.replace(/\.mp3$/i, '') : info.id;
+    const metadataKey = await this.s3.uploadCallMetadata(record, idKey);
+
+    await this.writeCallLog(
+      info.company_id,
+      info.campaign_id,
+      info.contact_id,
+      info.id,
+      's3.call_record_uploaded',
+      'system',
+      { metadataKey, recordingKey, record },
+    );
+  }
+
+  /**
+   * Attaches a call recording (.mp3 URL) to an existing call attempt, uploads it to S3,
+   * and writes the matching metadata JSON record.
+   */
+  async attachRecordingToAttempt(
+    companyId: string,
+    campaignId: string,
+    attemptId: string,
+    recordingUrl: string,
+  ): Promise<{ metadataKey: string | null; recordingKey: string | null; filename: string | null }> {
+    if (!this.s3.isEnabled()) {
+      throw new BadRequestException('Amazon S3 storage is not configured on this server');
+    }
+    const meta = await this.db.query<{
+      id: string;
+      company_id: string;
+      campaign_id: string;
+      contact_id: string;
+      started_at: Date;
+      duration_seconds: number;
+      contact_name: string | null;
+      customer_phone_encrypted: string;
+      agent_phone_encrypted: string;
+      timezone: string;
+    }>(
+      `select a.id, a.company_id, a.campaign_id, a.contact_id, a.started_at, a.duration_seconds,
+              ct.name as contact_name, ct.phone_encrypted as customer_phone_encrypted,
+              c.agent_phone_encrypted, co.timezone
+       from call_attempts a
+       join contacts ct on ct.id = a.contact_id
+       join campaigns c on c.id = a.campaign_id
+       join companies co on co.id = a.company_id
+       where a.id = $1 and a.campaign_id = $2 and a.company_id = $3`,
+      [attemptId, campaignId, companyId],
+    );
+    const info = meta.rows[0];
+    if (!info) throw new NotFoundException('Call attempt not found');
+
+    const timezone = info.timezone || 'Asia/Kolkata';
+    const { date } = formatCallDateTime(info.started_at, timezone);
+    const filename = generateRecordingFilename('mp3');
+    const recordingKey = await this.s3.downloadAndUploadRecording(date, filename, recordingUrl);
+
+    const record = buildS3CallRecord({
+      name: info.contact_name || 'Unknown',
+      dialer: decryptSecret(info.agent_phone_encrypted),
+      recipient: decryptSecret(info.customer_phone_encrypted),
+      startedAt: info.started_at,
+      durationSeconds: info.duration_seconds || 0,
+      filename,
+      timezone,
+    });
+    const metadataKey = await this.s3.uploadCallMetadata(record, filename.replace(/\.mp3$/i, ''));
+
+    await this.writeCallLog(
+      info.company_id,
+      info.campaign_id,
+      info.contact_id,
+      info.id,
+      's3.recording_uploaded',
+      'system',
+      { metadataKey, recordingKey, filename },
+    );
+
+    return { metadataKey, recordingKey, filename };
   }
 
   private scheduleNextCall(campaignId: string, delayMs: number) {

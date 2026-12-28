@@ -456,6 +456,26 @@ export class CampaignsController {
     return { attempts: res.rows };
   }
 
+  @Post(':id/attempts/:attemptId/recording')
+  @UseGuards(ApiKeyOrJwtGuard)
+  @Scopes('contacts:write')
+  async attachRecording(
+    @Req() req: { auth: AuthContext },
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('attemptId', ParseUUIDPipe) attemptId: string,
+    @Body() body: { recordingUrl: string },
+  ) {
+    if (!body?.recordingUrl || !/^https?:\/\//i.test(body.recordingUrl.trim())) {
+      throw new BadRequestException('recordingUrl must start with http:// or https://');
+    }
+    return this.engine.attachRecordingToAttempt(
+      req.auth.companyId,
+      id,
+      attemptId,
+      body.recordingUrl.trim(),
+    );
+  }
+
   @Get(':id/reports')
   @UseGuards(ApiKeyOrJwtGuard)
   @Scopes('campaigns:read')

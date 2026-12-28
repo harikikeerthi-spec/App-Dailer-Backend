@@ -13,6 +13,7 @@ import { PairingController } from './pairing/pairing.controller';
 import { RealtimeBusService } from './realtime/realtime-bus.service';
 import { SessionsGateway } from './realtime/sessions.gateway';
 import { SessionLeaseService } from './sessions/session-lease.service';
+import { S3StorageService } from './storage/s3.service';
 import { WebhooksController } from './webhooks/webhooks.controller';
 import { WebhooksService } from './webhooks/webhooks.service';
 
@@ -30,6 +31,7 @@ import { WebhooksService } from './webhooks/webhooks.service';
     AuditService,
     RealtimeBusService,
     SessionLeaseService,
+    S3StorageService,
     WebhooksService,
     MockProvider,
     {

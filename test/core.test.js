@@ -29,6 +29,12 @@ const {
 
 const { MockProvider } = require('../dist/calling/mock.provider');
 const { CONFIG } = require('../dist/config/env');
+const {
+  formatCallDateTime,
+  formatDurationHms,
+  generateRecordingFilename,
+  buildS3CallRecord,
+} = require('../dist/common/call-record');
 
 test('phone normalization supports Indian 10-digit, 0-prefix, 91-prefix, and E.164', () => {
   assert.equal(normalizePhone('9876543210'), '+919876543210');
@@ -168,4 +174,35 @@ test('pairing code generator and UniversalDialer browser SDK load properly', () 
   assert.equal(typeof client.startCampaign, 'function');
   assert.equal(typeof client.resumeCampaign, 'function');
   assert.equal(typeof client.stopCampaign, 'function');
+});
+
+test('S3 call record formats IST 24h time, DD-MM-YYYY date, HH:MM:SS duration, and .mp3 filename', () => {
+  // 2026-12-27T14:29:00Z == 19:59 IST on 27-12-2026
+  const startedAt = new Date('2026-12-27T14:29:00Z');
+  const dt = formatCallDateTime(startedAt, 'Asia/Kolkata');
+  assert.equal(dt.date, '27-12-2026');
+  assert.equal(dt.time, '19:59');
+  assert.equal(formatDurationHms(159), '00:02:39');
+
+  const filename = generateRecordingFilename('mp3');
+  assert.match(filename, /^[a-f0-9]{24}\.mp3$/);
+
+  const rec = buildS3CallRecord({
+    name: 'manohar',
+    dialer: '+91698741235',
+    recipient: '+917894561230',
+    startedAt,
+    durationSeconds: 159,
+    filename,
+    timezone: 'Asia/Kolkata',
+  });
+  assert.deepEqual(rec, {
+    name: 'manohar',
+    dialer: '+91698741235',
+    recipient: '+917894561230',
+    time: '19:59',
+    duration: '00:02:39',
+    date: '27-12-2026',
+    filename,
+  });
 });
