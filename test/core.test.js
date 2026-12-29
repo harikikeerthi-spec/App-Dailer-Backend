@@ -37,6 +37,8 @@ const {
   buildS3CallRecord,
 } = require('../dist/common/call-record');
 
+const { parseJsonObjectSafe } = require('../dist/ai/ai.service');
+
 test('phone normalization supports Indian 10-digit, 0-prefix, 91-prefix, and E.164', () => {
   assert.equal(normalizePhone('9876543210'), '+919876543210');
   assert.equal(normalizePhone('09876543210'), '+919876543210');
@@ -213,4 +215,20 @@ test('S3 call record formats IST 24h time, DD-MM-YYYY date, HH:MM:SS duration, a
   assert.equal(detectAudioExtension('https://cdn.example.com/rec/123', 'audio/ogg; codecs=opus'), 'ogg');
   assert.equal(detectAudioExtension('https://cdn.example.com/rec/123', 'audio/mp4'), 'm4a');
   assert.equal(detectAudioExtension('https://cdn.example.com/rec/123.amr', 'application/octet-stream'), 'amr');
+});
+
+test('AI JSON response parser handles clean JSON, markdown fences, prose, and invalid text', () => {
+  assert.deepEqual(
+    parseJsonObjectSafe('{"summary":"Interested","sentiment":"positive"}'),
+    { summary: 'Interested', sentiment: 'positive' },
+  );
+  assert.deepEqual(
+    parseJsonObjectSafe('```json\n{"summary":"Call back","priority":"high"}\n```'),
+    { summary: 'Call back', priority: 'high' },
+  );
+  assert.deepEqual(
+    parseJsonObjectSafe('Here is your result:\n{"summary":"Busy"}\nThanks!'),
+    { summary: 'Busy' },
+  );
+  assert.equal(parseJsonObjectSafe('No JSON here at all'), null);
 });

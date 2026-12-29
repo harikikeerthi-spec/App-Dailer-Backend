@@ -1,4 +1,6 @@
 import { Module } from '@nestjs/common';
+import { AiController } from './ai/ai.controller';
+import { AiService } from './ai/ai.service';
 import { AuditService } from './audit/audit.service';
 import { AuthController } from './auth/auth.controller';
 import { CallingEngineService } from './calling/calling-engine.service';
@@ -25,10 +27,12 @@ import { WebhooksService } from './webhooks/webhooks.service';
     CampaignsController,
     IntegrationsController,
     WebhooksController,
+    AiController,
   ],
   providers: [
     DatabaseService,
     AuditService,
+    AiService,
     RealtimeBusService,
     SessionLeaseService,
     S3StorageService,

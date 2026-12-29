@@ -21,6 +21,9 @@ export interface AppConfig {
   awsS3Prefix: string;
   awsAccessKeyId: string;
   awsSecretAccessKey: string;
+  openrouterApiKey: string;
+  openrouterModel: string;
+  openrouterSiteUrl: string;
 }
 
 function num(value: string | undefined, fallback: number): number {
@@ -73,6 +76,9 @@ export function loadConfig(): AppConfig {
     awsS3Prefix: (process.env.AWS_S3_PREFIX || 'calls/').trim().replace(/^\/+|\/+$/g, '') + '/',
     awsAccessKeyId: (process.env.AWS_ACCESS_KEY_ID || '').trim(),
     awsSecretAccessKey: (process.env.AWS_SECRET_ACCESS_KEY || '').trim(),
+    openrouterApiKey: (process.env.OPENROUTER_API_KEY || '').trim(),
+    openrouterModel: (process.env.OPENROUTER_MODEL || 'openai/gpt-4o-mini').trim(),
+    openrouterSiteUrl: (process.env.OPENROUTER_SITE_URL || 'https://appcaller.vidyaloans.in').trim(),
   };
 }
 
