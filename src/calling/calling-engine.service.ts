@@ -169,7 +169,11 @@ export class CallingEngineService implements OnModuleInit, OnModuleDestroy {
   }
 
   private assertCampaignAccess(campaign: CampaignRow, auth: AuthContext) {
-    if (auth.kind === 'user' && auth.role === 'agent' && campaign.owner_id !== auth.userId) {
+    if (
+      auth.kind === 'user' &&
+      (auth.role === 'agent' || auth.deviceType === 'mobile') &&
+      campaign.owner_id !== auth.userId
+    ) {
       throw new NotFoundException('Campaign not found');
     }
   }
@@ -929,7 +933,10 @@ export class CallingEngineService implements OnModuleInit, OnModuleDestroy {
         );
 
     const row = res.rows[0];
-    if (!row || (auth.role === 'agent' && row.owner_id !== auth.userId)) {
+    if (
+      !row ||
+      ((auth.role === 'agent' || auth.deviceType === 'mobile') && row.owner_id !== auth.userId)
+    ) {
       throw new NotFoundException('Active call attempt not found');
     }
 

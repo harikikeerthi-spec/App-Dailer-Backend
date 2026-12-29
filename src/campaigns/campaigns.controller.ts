@@ -228,11 +228,18 @@ export class CampaignsController {
   @Get()
   @UseGuards(ApiKeyOrJwtGuard)
   @Scopes('campaigns:read')
-  async list(@Req() req: { auth: AuthContext }) {
+  async list(@Req() req: { auth: AuthContext }, @Query('scope') scope?: string) {
     const auth = req.auth;
     const params: unknown[] = [auth.companyId];
     let ownerClause = '';
-    if (auth.kind === 'user' && auth.role === 'agent') {
+    const allowCompanyScope =
+      scope === 'all' &&
+      auth.kind === 'user' &&
+      auth.role !== 'agent' &&
+      auth.deviceType !== 'mobile';
+
+    // Every logged-in user (especially mobile devices) sees ONLY their own call history by default.
+    if (auth.kind === 'user' && !allowCompanyScope) {
       params.push(auth.userId);
       ownerClause = 'and c.owner_id = $2';
     }
@@ -275,7 +282,12 @@ export class CampaignsController {
       [id, auth.companyId],
     );
     const campaign = cRes.rows[0];
-    if (!campaign || (auth.kind === 'user' && auth.role === 'agent' && campaign.owner_id !== auth.userId)) {
+    if (
+      !campaign ||
+      (auth.kind === 'user' &&
+        (auth.role === 'agent' || auth.deviceType === 'mobile') &&
+        campaign.owner_id !== auth.userId)
+    ) {
       throw new NotFoundException('Campaign not found');
     }
 
