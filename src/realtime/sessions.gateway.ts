@@ -119,12 +119,18 @@ export class SessionsGateway implements OnGatewayInit, OnGatewayConnection, OnGa
   @SubscribeMessage('call_ended')
   async handleCallEnded(
     @ConnectedSocket() socket: Socket,
-    @MessageBody() body: { attemptId?: string; contactId?: string; outcome: string },
+    @MessageBody() body: { attemptId?: string; contactId?: string; outcome: string; durationSeconds?: number },
   ) {
     const auth = socket.data.auth as AuthContext | undefined;
     if (!auth) return { ok: false, error: 'Unauthorized' };
     try {
-      return await this.engine.handleMockCallEnded(auth, body?.attemptId, body?.contactId, body?.outcome);
+      return await this.engine.handleMockCallEnded(
+        auth,
+        body?.attemptId,
+        body?.contactId,
+        body?.outcome,
+        body?.durationSeconds,
+      );
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }

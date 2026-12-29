@@ -886,6 +886,7 @@ export class CallingEngineService implements OnModuleInit, OnModuleDestroy {
     attemptId: string | undefined,
     contactId: string | undefined,
     outcome: string,
+    reportedDurationSeconds?: number,
   ): Promise<{ ok: boolean; status?: string }> {
     if (!ALLOWED_CALL_OUTCOMES.includes(outcome as CallOutcome)) {
       throw new BadRequestException(`outcome must be one of: ${ALLOWED_CALL_OUTCOMES.join(', ')}`);
@@ -933,9 +934,27 @@ export class CallingEngineService implements OnModuleInit, OnModuleDestroy {
     }
 
     const attemptStatus: AttemptStatus = outcome === 'answered' ? 'completed' : (outcome as AttemptStatus);
-    let durationSeconds = Math.max(0, Math.round((Date.now() - row.started_at.getTime()) / 1000));
-    if (this.provider instanceof MockProvider && row.provider_call_sid) {
-      durationSeconds = this.provider.recordSimulatedEnd(row.provider_call_sid, attemptStatus);
+    let durationSeconds: number;
+    const hasReportedDuration =
+      typeof reportedDurationSeconds === 'number' &&
+      Number.isFinite(reportedDurationSeconds) &&
+      reportedDurationSeconds >= 0;
+
+    if (hasReportedDuration) {
+      durationSeconds = Math.round(reportedDurationSeconds);
+      if (this.provider instanceof MockProvider && row.provider_call_sid) {
+        this.provider.recordSimulatedEnd(row.provider_call_sid, attemptStatus);
+      }
+    } else if (outcome !== 'answered') {
+      durationSeconds = 0;
+      if (this.provider instanceof MockProvider && row.provider_call_sid) {
+        this.provider.recordSimulatedEnd(row.provider_call_sid, attemptStatus);
+      }
+    } else {
+      durationSeconds = Math.max(0, Math.round((Date.now() - row.started_at.getTime()) / 1000));
+      if (this.provider instanceof MockProvider && row.provider_call_sid) {
+        durationSeconds = this.provider.recordSimulatedEnd(row.provider_call_sid, attemptStatus);
+      }
     }
 
     await this.finalizeAttemptOutcome(
@@ -944,7 +963,7 @@ export class CallingEngineService implements OnModuleInit, OnModuleDestroy {
       durationSeconds,
       outcome,
       'agent_mock',
-      { outcome, simulated: true },
+      { outcome, durationSeconds, simulated: true },
       'mock',
     );
     return { ok: true, status: outcome };
