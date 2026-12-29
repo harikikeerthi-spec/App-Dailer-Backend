@@ -13,6 +13,13 @@ async function bootstrap() {
     rawBody: true,
   });
 
+  // Accept raw binary audio uploads (any format, up to 30 MB) for call recordings
+  // without interfering with JSON body parsing or webhook rawBody verification.
+  app.useBodyParser('raw', {
+    type: ['audio/*', 'application/octet-stream', 'video/3gpp', 'video/webm', 'video/mp4'],
+    limit: '30mb',
+  });
+
   app.enableCors({
     origin: CONFIG.corsOrigin === '*' ? true : CONFIG.corsOrigin.split(',').map(s => s.trim()),
     credentials: true,

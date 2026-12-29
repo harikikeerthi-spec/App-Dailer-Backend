@@ -44,6 +44,10 @@ export class S3StorageService {
     );
   }
 
+  getBucketName(): string {
+    return CONFIG.awsS3Bucket;
+  }
+
   isEnabled(): boolean {
     return this.client !== null && Boolean(CONFIG.awsS3Bucket);
   }
@@ -84,6 +88,24 @@ export class S3StorageService {
       }),
     );
     return key;
+  }
+
+  /**
+   * Uploads raw call recording bytes (any audio format: mp3, m4a, wav, ogg, amr, aac, 3gp, etc.)
+   * and returns the stored S3 key, generated filename, and resolved content type.
+   */
+  async uploadRecordingAnyFormat(
+    dateFolder: string,
+    originalFilename: string | null | undefined,
+    buffer: Buffer,
+    contentType?: string | null,
+  ): Promise<{ key: string | null; filename: string; contentType: string }> {
+    const ext = detectAudioExtension(originalFilename, contentType);
+    const filename = generateRecordingFilename(ext);
+    const safeMime =
+      contentType && contentType.trim() ? contentType.split(';')[0].trim() : 'application/octet-stream';
+    const key = await this.uploadRecordingBuffer(dateFolder, filename, buffer, safeMime);
+    return { key, filename, contentType: safeMime };
   }
 
   async downloadAndUploadRecording(

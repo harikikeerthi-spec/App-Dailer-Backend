@@ -1277,6 +1277,138 @@ export class CallingEngineService implements OnModuleInit, OnModuleDestroy {
     } else {
       this.logger.log(`S3 audit (${auditReport.status}) for attempt ${info.id}: ${auditReport.summary}`);
     }
+
+    if (recordingUrl && auditReport.recordingSafeInS3 && auditReport.metadataSafeInS3) {
+      await this.webhooks.enqueueEvent(info.company_id, 'call.recording_ready', {
+        campaignId: info.campaign_id,
+        contactId: info.contact_id,
+        attemptId: info.id,
+        s3Bucket: this.s3.getBucketName(),
+        s3MetadataKey: metadataKey,
+        s3RecordingKey: recordingKey,
+        filename,
+        record,
+        s3Verified: true,
+      });
+    }
+  }
+
+  /**
+   * Uploads a raw recording audio buffer (from the Flutter app's auto-uploader or any partner)
+   * in ANY audio format, stores matching metadata JSON in S3, verifies both with HeadObject + AI,
+   * and emits `call.recording_ready` webhook to the partner website.
+   */
+  async attachRecordingBufferToAttempt(
+    companyId: string,
+    campaignId: string,
+    attemptId: string,
+    buffer: Buffer,
+    originalFilename?: string | null,
+    contentType?: string | null,
+  ): Promise<{
+    metadataKey: string | null;
+    recordingKey: string | null;
+    filename: string;
+    verified: boolean;
+    auditStatus: string;
+    summary: string;
+  }> {
+    if (!this.s3.isEnabled()) {
+      throw new BadRequestException('Amazon S3 storage is not configured on this server');
+    }
+    if (!buffer || buffer.length === 0) {
+      throw new BadRequestException('Recording file body is empty');
+    }
+
+    const meta = await this.db.query<{
+      id: string;
+      company_id: string;
+      campaign_id: string;
+      contact_id: string;
+      started_at: Date;
+      duration_seconds: number;
+      contact_name: string | null;
+      customer_phone_encrypted: string;
+      agent_phone_encrypted: string;
+      timezone: string;
+    }>(
+      `select a.id, a.company_id, a.campaign_id, a.contact_id, a.started_at, a.duration_seconds,
+              ct.name as contact_name, ct.phone_encrypted as customer_phone_encrypted,
+              c.agent_phone_encrypted, co.timezone
+       from call_attempts a
+       join contacts ct on ct.id = a.contact_id
+       join campaigns c on c.id = a.campaign_id
+       join companies co on co.id = a.company_id
+       where a.id = $1 and a.campaign_id = $2 and a.company_id = $3`,
+      [attemptId, campaignId, companyId],
+    );
+    const info = meta.rows[0];
+    if (!info) throw new NotFoundException('Call attempt not found');
+
+    const timezone = info.timezone || 'Asia/Kolkata';
+    const { date } = formatCallDateTime(info.started_at, timezone);
+    const uploaded = await this.s3.uploadRecordingAnyFormat(
+      date,
+      originalFilename,
+      buffer,
+      contentType,
+    );
+    const filename = uploaded.filename;
+    const recordingKey = uploaded.key;
+
+    const record = buildS3CallRecord({
+      name: info.contact_name || 'Unknown',
+      dialer: decryptSecret(info.agent_phone_encrypted),
+      recipient: decryptSecret(info.customer_phone_encrypted),
+      startedAt: info.started_at,
+      durationSeconds: info.duration_seconds || 0,
+      filename,
+      timezone,
+    });
+    const metadataKey = await this.s3.uploadCallMetadata(record, filename.replace(/\.[^.]+$/, ''));
+
+    const metadataCheck = await this.s3.verifyObjectExists(metadataKey);
+    const recordingCheck = await this.s3.verifyObjectExists(recordingKey);
+    const auditReport = await this.ai.auditS3Transfer({
+      record,
+      metadataCheck,
+      recordingExpected: true,
+      recordingCheck,
+    });
+
+    await this.writeCallLog(
+      info.company_id,
+      info.campaign_id,
+      info.contact_id,
+      info.id,
+      auditReport.status === 'error' ? 'ai.s3_verification_failed' : 'ai.s3_verified',
+      'system',
+      { metadataKey, recordingKey, filename, originalFilename, metadataCheck, recordingCheck, audit: auditReport },
+    );
+
+    const verified = auditReport.metadataSafeInS3 && auditReport.recordingSafeInS3 && auditReport.formatValid;
+    if (verified) {
+      await this.webhooks.enqueueEvent(info.company_id, 'call.recording_ready', {
+        campaignId: info.campaign_id,
+        contactId: info.contact_id,
+        attemptId: info.id,
+        s3Bucket: this.s3.getBucketName(),
+        s3MetadataKey: metadataKey,
+        s3RecordingKey: recordingKey,
+        filename,
+        record,
+        s3Verified: true,
+      });
+    }
+
+    return {
+      metadataKey,
+      recordingKey,
+      filename,
+      verified,
+      auditStatus: auditReport.status,
+      summary: auditReport.summary,
+    };
   }
 
   /**
@@ -1352,6 +1484,20 @@ export class CallingEngineService implements OnModuleInit, OnModuleDestroy {
       'system',
       { metadataKey, recordingKey, filename, metadataCheck, recordingCheck, audit: auditReport },
     );
+
+    if (auditReport.metadataSafeInS3 && auditReport.recordingSafeInS3 && auditReport.formatValid) {
+      await this.webhooks.enqueueEvent(info.company_id, 'call.recording_ready', {
+        campaignId: info.campaign_id,
+        contactId: info.contact_id,
+        attemptId: info.id,
+        s3Bucket: this.s3.getBucketName(),
+        s3MetadataKey: metadataKey,
+        s3RecordingKey: recordingKey,
+        filename,
+        record,
+        s3Verified: true,
+      });
+    }
 
     return { metadataKey, recordingKey, filename };
   }

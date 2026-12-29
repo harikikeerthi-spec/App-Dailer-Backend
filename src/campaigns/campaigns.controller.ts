@@ -3,6 +3,7 @@ import {
   Body,
   Controller,
   Get,
+  Headers,
   NotFoundException,
   Param,
   ParseUUIDPipe,
@@ -12,7 +13,7 @@ import {
   Res,
   UseGuards,
 } from '@nestjs/common';
-import type { Response } from 'express';
+import type { Request, Response } from 'express';
 import { AuditService } from '../audit/audit.service';
 import { CallingEngineService } from '../calling/calling-engine.service';
 import { escapeCsvCell, parseContactsCsv } from '../common/csv';
@@ -473,6 +474,60 @@ export class CampaignsController {
       id,
       attemptId,
       body.recordingUrl.trim(),
+    );
+  }
+
+  /**
+   * Raw binary upload for call recordings in ANY format (used by our Flutter app's
+   * auto-uploader for Samsung/built-in Call Recorder files, or any external uploader).
+   * Max 30 MB per call recording.
+   */
+  @Post(':id/attempts/:attemptId/recording-upload')
+  @UseGuards(ApiKeyOrJwtGuard)
+  @Scopes('contacts:write')
+  async uploadRecordingFile(
+    @Req() req: Request & { auth: AuthContext; rawBody?: Buffer },
+    @Param('id', ParseUUIDPipe) id: string,
+    @Param('attemptId', ParseUUIDPipe) attemptId: string,
+    @Headers('content-type') contentType?: string,
+    @Headers('x-recording-filename') originalFilename?: string,
+  ) {
+    const maxBytes = 30 * 1024 * 1024;
+    let buffer: Buffer;
+
+    if (Buffer.isBuffer(req.rawBody) && req.rawBody.length > 0) {
+      buffer = req.rawBody;
+    } else if (Buffer.isBuffer(req.body) && req.body.length > 0) {
+      buffer = req.body;
+    } else {
+      buffer = await new Promise<Buffer>((resolve, reject) => {
+        const chunks: Buffer[] = [];
+        let total = 0;
+        req.on('data', (chunk: Buffer) => {
+          total += chunk.length;
+          if (total > maxBytes) {
+            req.destroy();
+            reject(new BadRequestException('Recording file exceeds 30 MB limit'));
+            return;
+          }
+          chunks.push(chunk);
+        });
+        req.on('end', () => resolve(Buffer.concat(chunks)));
+        req.on('error', reject);
+      });
+    }
+
+    if (buffer.length > maxBytes) {
+      throw new BadRequestException('Recording file exceeds 30 MB limit');
+    }
+
+    return this.engine.attachRecordingBufferToAttempt(
+      req.auth.companyId,
+      id,
+      attemptId,
+      buffer,
+      originalFilename,
+      contentType,
     );
   }
 
