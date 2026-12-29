@@ -1,22 +1,27 @@
-import { Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
-import { ALLOWED_DISPOSITIONS, Disposition } from '../common/types';
+import { Injectable, Logger } from '@nestjs/common';
+import { S3CallRecord, validateS3CallRecord } from '../common/call-record';
+import { ContactStatus } from '../common/types';
 import { CONFIG } from '../config/env';
+import { S3ObjectVerification } from '../storage/s3.service';
 
-export interface ChatMessage {
-  role: 'system' | 'user' | 'assistant';
-  content: string;
+export interface CallOutcomeVerification {
+  isAnswered: boolean;
+  verifiedStatus: ContactStatus;
+  confidence: number;
+  reason: string;
+  checkedBy: 'ai' | 'rules';
 }
 
-export interface NoteSummaryResult {
+export interface S3AuditReport {
+  formatValid: boolean;
+  metadataSafeInS3: boolean;
+  recordingExpected: boolean;
+  recordingSafeInS3: boolean;
+  status: 'ok' | 'warning' | 'error';
+  issues: string[];
   summary: string;
-  suggestedDisposition: Disposition;
-  sentiment: 'positive' | 'neutral' | 'negative';
-  priority: 'high' | 'medium' | 'low';
-  nextAction: string;
+  checkedBy: 'ai' | 'rules';
 }
-
-const VALID_SENTIMENTS = new Set(['positive', 'neutral', 'negative']);
-const VALID_PRIORITIES = new Set(['high', 'medium', 'low']);
 
 /** Safely extracts a JSON object from an LLM response (even if wrapped in markdown fences). */
 export function parseJsonObjectSafe(raw: string): Record<string, unknown> | null {
@@ -40,6 +45,15 @@ export function parseJsonObjectSafe(raw: string): Record<string, unknown> | null
   }
 }
 
+const NOT_ANSWERED_HINT =
+  /\b(not\s*answered|no\s*answer|didn'?t\s*(?:pick|answer)|did\s*not\s*(?:pick|answer)|busy|switched?\s*off|unreachable|voicemail|declined|cut\s+the\s+call|rejected|wrong\s+number|rang\s+out)\b/i;
+
+/**
+ * Silent backend AI quality & integrity verifier powered by OpenRouter:
+ * 1. Verifies whether a call was truly `answered` or `not answered` (so the Flutter History tab stays accurate).
+ * 2. Verifies the exact S3 JSON format (`name`, `dialer`, `recipient`, 24h `time`, `duration`, `date`, `filename`).
+ * 3. Verifies both the S3 JSON record and call recording audio safely exist in S3 with non-zero bytes.
+ */
 @Injectable()
 export class AiService {
   private readonly logger = new Logger(AiService.name);
@@ -53,21 +67,18 @@ export class AiService {
     return {
       enabled: this.isEnabled(),
       model: CONFIG.openrouterModel,
+      mode: 'call_and_s3_verifier',
     };
   }
 
-  private async complete(
-    messages: ChatMessage[],
-    options: { temperature?: number; maxTokens?: number } = {},
-  ): Promise<string> {
-    if (!this.isEnabled()) {
-      throw new ServiceUnavailableException(
-        'AI is not configured on this server (OPENROUTER_API_KEY is missing).',
-      );
-    }
+  private async askJson(
+    systemPrompt: string,
+    userPrompt: string,
+  ): Promise<Record<string, unknown> | null> {
+    if (!this.isEnabled()) return null;
 
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 25_000);
+    const timeout = setTimeout(() => controller.abort(), 15_000);
     try {
       const res = await fetch(this.endpoint, {
         method: 'POST',
@@ -75,13 +86,16 @@ export class AiService {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${CONFIG.openrouterApiKey}`,
           'HTTP-Referer': CONFIG.openrouterSiteUrl,
-          'X-Title': 'Universal Dialer',
+          'X-Title': 'Universal Dialer Verifier',
         },
         body: JSON.stringify({
           model: CONFIG.openrouterModel,
-          messages,
-          temperature: options.temperature ?? 0.4,
-          max_tokens: options.maxTokens ?? 500,
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userPrompt },
+          ],
+          temperature: 0.1,
+          max_tokens: 220,
         }),
         signal: controller.signal,
       });
@@ -92,176 +106,188 @@ export class AiService {
       };
 
       if (!res.ok) {
-        const msg = data?.error?.message || `OpenRouter HTTP ${res.status}`;
-        this.logger.warn(`OpenRouter request failed: ${msg}`);
-        throw new ServiceUnavailableException(`AI request failed: ${msg}`);
+        this.logger.warn(`OpenRouter verifier error (${res.status}): ${data?.error?.message || 'failed'}`);
+        return null;
       }
-
-      const text = data?.choices?.[0]?.message?.content?.trim();
-      if (!text) {
-        throw new ServiceUnavailableException('AI returned an empty response.');
-      }
-      return text;
+      const content = data?.choices?.[0]?.message?.content;
+      return typeof content === 'string' ? parseJsonObjectSafe(content) : null;
     } catch (err) {
-      if (err instanceof ServiceUnavailableException) throw err;
-      const msg = err instanceof Error ? err.message : String(err);
-      this.logger.warn(`OpenRouter error: ${msg}`);
-      throw new ServiceUnavailableException(`Could not reach AI service: ${msg}`);
+      this.logger.warn(`OpenRouter verifier unreachable: ${err instanceof Error ? err.message : String(err)}`);
+      return null;
     } finally {
       clearTimeout(timeout);
     }
   }
 
-  async summarizeNote(input: {
-    companyName: string;
-    contactName?: string;
-    outcome?: string;
-    notes: string;
-    callCategory?: string;
-  }): Promise<NoteSummaryResult> {
-    const prompt = [
-      `Company: ${input.companyName}`,
-      `Category: ${input.callCategory || 'service'}`,
-      `Customer: ${input.contactName || 'Customer'}`,
-      `Call outcome: ${input.outcome || 'completed'}`,
-      `Agent notes: ${input.notes}`,
-      '',
-      `Allowed dispositions: ${ALLOWED_DISPOSITIONS.join(', ')}.`,
-      'Return ONLY a valid JSON object with exact keys:',
-      '{"summary":"1-2 crisp sentences","suggestedDisposition":"one allowed disposition","sentiment":"positive|neutral|negative","priority":"high|medium|low","nextAction":"one short action step"}',
-    ].join('\n');
+  /**
+   * Verifies whether a finished call should appear as `Answered` or `Not Answered` in History.
+   * Always falls back cleanly to deterministic rules if AI is disabled or unreachable.
+   */
+  async verifyCallOutcome(input: {
+    rawStatus: ContactStatus;
+    durationSeconds: number;
+    hangupReason?: string | null;
+    endedBy?: string | null;
+    notes?: string | null;
+    disposition?: string | null;
+  }): Promise<CallOutcomeVerification> {
+    const duration = Math.max(0, Math.round(input.durationSeconds || 0));
+    const textHint = `${input.hangupReason ?? ''} ${input.notes ?? ''} ${input.disposition ?? ''}`;
 
-    const raw = await this.complete(
+    // Fast deterministic baseline (never turns a hard no_answer/busy/failed/interrupted into answered).
+    let baselineAnswered = input.rawStatus === 'answered';
+    let baselineStatus: ContactStatus = input.rawStatus;
+    let baselineReason = 'Matches reported call status';
+
+    if (baselineAnswered && duration <= 0 && !input.notes?.trim()) {
+      baselineAnswered = false;
+      baselineStatus = 'no_answer';
+      baselineReason = 'Reported answered with 0s duration';
+    } else if (baselineAnswered && NOT_ANSWERED_HINT.test(textHint)) {
+      baselineAnswered = false;
+      baselineStatus = 'no_answer';
+      baselineReason = 'Notes/hangup reason indicate call was not answered';
+    }
+
+    // Use OpenRouter AI only when enabled AND there is ambiguous context (notes/hangup reason/short duration).
+    const needsAiCheck =
+      this.isEnabled() &&
+      (Boolean(input.notes?.trim()) ||
+        Boolean(input.disposition?.trim()) ||
+        (input.rawStatus === 'answered' && duration < 5) ||
+        Boolean(input.hangupReason && !['completed', 'answered'].includes(input.hangupReason)));
+
+    if (!needsAiCheck) {
+      return {
+        isAnswered: baselineAnswered,
+        verifiedStatus: baselineStatus,
+        confidence: baselineAnswered === (input.rawStatus === 'answered') ? 0.9 : 0.85,
+        reason: baselineReason,
+        checkedBy: 'rules',
+      };
+    }
+
+    const aiObj = await this.askJson(
+      'You verify outbound call outcomes for a dialer History tab. Never guess without evidence. Return strictly valid JSON only.',
       [
-        {
-          role: 'system',
-          content:
-            'You are a concise CRM call-wrap assistant for Indian outbound teams. Return strictly valid JSON only.',
-        },
-        { role: 'user', content: prompt },
-      ],
-      { temperature: 0.2, maxTokens: 260 },
+        `Reported status: ${input.rawStatus}`,
+        `Duration seconds: ${duration}`,
+        `Hangup reason: ${input.hangupReason ?? 'none'}`,
+        `Ended by: ${input.endedBy ?? 'unknown'}`,
+        `Disposition: ${input.disposition ?? 'none'}`,
+        `Notes: ${input.notes ?? 'none'}`,
+        '',
+        'Decide if a human customer actually answered the call.',
+        'Return ONLY JSON: {"isAnswered":true|false,"confidence":0.0-1.0,"reason":"short reason under 15 words"}',
+      ].join('\n'),
     );
 
-    const obj = parseJsonObjectSafe(raw);
-    const dispRaw = typeof obj?.suggestedDisposition === 'string' ? obj.suggestedDisposition : 'follow_up';
-    const suggestedDisposition: Disposition = (ALLOWED_DISPOSITIONS as readonly string[]).includes(dispRaw)
-      ? (dispRaw as Disposition)
-      : 'follow_up';
-    const sentRaw = typeof obj?.sentiment === 'string' ? obj.sentiment : 'neutral';
-    const prioRaw = typeof obj?.priority === 'string' ? obj.priority : 'medium';
+    if (aiObj && typeof aiObj.isAnswered === 'boolean') {
+      const isAnswered = aiObj.isAnswered;
+      const confidence =
+        typeof aiObj.confidence === 'number' && Number.isFinite(aiObj.confidence)
+          ? Math.max(0, Math.min(1, aiObj.confidence))
+          : 0.8;
+      const verifiedStatus: ContactStatus = isAnswered
+        ? 'answered'
+        : input.rawStatus === 'answered'
+          ? 'no_answer'
+          : input.rawStatus;
+      return {
+        isAnswered,
+        verifiedStatus,
+        confidence,
+        reason:
+          typeof aiObj.reason === 'string' && aiObj.reason.trim()
+            ? aiObj.reason.trim()
+            : baselineReason,
+        checkedBy: 'ai',
+      };
+    }
 
     return {
-      summary:
-        typeof obj?.summary === 'string' && obj.summary.trim()
-          ? obj.summary.trim()
-          : input.notes.trim(),
-      suggestedDisposition,
-      sentiment: VALID_SENTIMENTS.has(sentRaw)
-        ? (sentRaw as NoteSummaryResult['sentiment'])
-        : 'neutral',
-      priority: VALID_PRIORITIES.has(prioRaw)
-        ? (prioRaw as NoteSummaryResult['priority'])
-        : 'medium',
-      nextAction:
-        typeof obj?.nextAction === 'string' && obj.nextAction.trim()
-          ? obj.nextAction.trim()
-          : 'Follow up as scheduled.',
+      isAnswered: baselineAnswered,
+      verifiedStatus: baselineStatus,
+      confidence: 0.8,
+      reason: baselineReason,
+      checkedBy: 'rules',
     };
   }
 
-  async generateCallScript(input: {
-    companyName: string;
-    contactName?: string;
-    callCategory?: string;
-    goal?: string;
-    language?: string;
-  }): Promise<string> {
-    const lang = input.language?.trim() || 'English';
-    const goal = input.goal?.trim() || 'Follow up politely on their loan/service enquiry';
-    const prompt = [
-      `Write a short, polite, compliant Indian outbound call script in ${lang}.`,
-      `Company: ${input.companyName}`,
-      `Customer name: ${input.contactName || 'there'}`,
-      `Call type: ${input.callCategory || 'service'}`,
-      `Goal: ${goal}`,
-      '',
-      'Format clearly with:',
-      '1. Greeting & Consent check (1 line)',
-      '2. Main message (2 lines)',
-      '3. Quick reply if busy',
-      '4. Closing',
-      'Keep it natural and under 120 words. Do NOT include placeholders like [phone number].',
-    ].join('\n');
+  /**
+   * Audits both the S3 JSON format and HeadObject verification for metadata + recording audio.
+   */
+  async auditS3Transfer(input: {
+    record: Partial<S3CallRecord>;
+    metadataCheck: S3ObjectVerification;
+    recordingExpected: boolean;
+    recordingCheck?: S3ObjectVerification | null;
+  }): Promise<S3AuditReport> {
+    const validation = validateS3CallRecord(input.record);
+    const issues: string[] = [...validation.issues];
 
-    return this.complete(
-      [
-        {
-          role: 'system',
-          content:
-            'You write concise, respectful, TRAI-conscious outbound call scripts for Indian businesses.',
-        },
-        { role: 'user', content: prompt },
-      ],
-      { temperature: 0.5, maxTokens: 320 },
-    );
-  }
+    const metadataSafeInS3 = input.metadataCheck.exists;
+    if (!metadataSafeInS3) {
+      issues.push(
+        `S3 JSON metadata missing or empty (${input.metadataCheck.error || input.metadataCheck.key || 'no key'})`,
+      );
+    }
 
-  async summarizeHistory(input: {
-    companyName: string;
-    totalCalls: number;
-    answered: number;
-    notAnswered: number;
-    recentNames: string[];
-  }): Promise<string> {
-    const answerRate =
-      input.totalCalls > 0 ? Math.round((input.answered / input.totalCalls) * 100) : 0;
-    const prompt = [
-      `Company: ${input.companyName}`,
-      `Total recent calls: ${input.totalCalls}`,
-      `Answered: ${input.answered} (${answerRate}%)`,
-      `Not answered / stopped / failed: ${input.notAnswered}`,
-      `Recent entries: ${input.recentNames.slice(0, 12).join(', ') || 'None'}`,
-      '',
-      'Give a crisp 3-bullet performance summary + 1 practical recommendation to improve pickup/conversion rate. Keep it under 90 words.',
-    ].join('\n');
+    const recordingSafeInS3 = input.recordingExpected
+      ? Boolean(input.recordingCheck?.exists)
+      : false;
 
-    return this.complete(
-      [
-        {
-          role: 'system',
-          content: 'You are a concise sales-calling analyst helping teams improve outbound results.',
-        },
-        { role: 'user', content: prompt },
-      ],
-      { temperature: 0.35, maxTokens: 250 },
-    );
-  }
+    if (input.recordingExpected && !recordingSafeInS3) {
+      issues.push(
+        `Call recording missing or empty in S3 (${input.recordingCheck?.error || input.recordingCheck?.key || 'no key'})`,
+      );
+    } else if (!input.recordingExpected) {
+      issues.push('No audio recording source supplied for this call (filename is null)');
+    }
 
-  async chat(input: {
-    companyName: string;
-    userName: string;
-    message: string;
-    history?: Array<{ role: 'user' | 'assistant'; content: string }>;
-  }): Promise<string> {
-    const safeHistory: ChatMessage[] = (input.history ?? [])
-      .slice(-8)
-      .filter(m => (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string')
-      .map(m => ({ role: m.role, content: m.content.slice(0, 1500) }));
+    let status: S3AuditReport['status'] = 'ok';
+    if (!validation.valid || !metadataSafeInS3 || (input.recordingExpected && !recordingSafeInS3)) {
+      status = 'error';
+    } else if (!input.recordingExpected) {
+      status = 'warning';
+    }
 
-    const messages: ChatMessage[] = [
-      {
-        role: 'system',
-        content:
-          `You are the built-in AI assistant inside the Universal Dialer app for ${input.companyName}. ` +
-          `You are helping ${input.userName}. ` +
-          `Keep replies short, practical, and friendly (under 150 words unless asked for more). ` +
-          `Help with call scripts, objection handling, WhatsApp/SMS follow-ups, call summaries, and Indian outbound calling best practices (never ask for or expose passwords/API keys/raw personal data).`,
-      },
-      ...safeHistory,
-      { role: 'user', content: input.message.slice(0, 2000) },
-    ];
+    let summary =
+      status === 'ok'
+        ? `Verified: S3 format valid, metadata (${input.metadataCheck.contentLength}B) and recording (${input.recordingCheck?.contentLength ?? 0}B) safely stored.`
+        : status === 'warning'
+          ? `Format valid & metadata (${input.metadataCheck.contentLength}B) safely stored in S3; no audio recording was provided.`
+          : `S3 verification issues detected: ${issues.join('; ')}`;
 
-    return this.complete(messages, { temperature: 0.5, maxTokens: 450 });
+    let checkedBy: 'ai' | 'rules' = 'rules';
+    if (this.isEnabled() && (issues.length > 0 || !input.recordingExpected)) {
+      const aiObj = await this.askJson(
+        'You audit S3 call-record & recording transfers. Return strictly valid JSON only.',
+        [
+          `Record format valid: ${validation.valid}`,
+          `Metadata in S3: ${metadataSafeInS3} (${input.metadataCheck.contentLength} bytes, ${input.metadataCheck.contentType ?? 'unknown'})`,
+          `Recording expected: ${input.recordingExpected}`,
+          `Recording in S3: ${recordingSafeInS3} (${input.recordingCheck?.contentLength ?? 0} bytes, ${input.recordingCheck?.contentType ?? 'none'})`,
+          `Detected issues: ${issues.join('; ') || 'none'}`,
+          '',
+          'Return ONLY JSON: {"summary":"one crisp sentence describing whether format, metadata, and recording are safely stored"}',
+        ].join('\n'),
+      );
+      if (aiObj && typeof aiObj.summary === 'string' && aiObj.summary.trim()) {
+        summary = aiObj.summary.trim();
+        checkedBy = 'ai';
+      }
+    }
+
+    return {
+      formatValid: validation.valid,
+      metadataSafeInS3,
+      recordingExpected: input.recordingExpected,
+      recordingSafeInS3,
+      status,
+      issues,
+      summary,
+      checkedBy,
+    };
   }
 }

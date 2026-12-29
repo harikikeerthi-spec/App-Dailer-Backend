@@ -35,6 +35,7 @@ const {
   generateRecordingFilename,
   detectAudioExtension,
   buildS3CallRecord,
+  validateS3CallRecord,
 } = require('../dist/common/call-record');
 
 const { parseJsonObjectSafe } = require('../dist/ai/ai.service');
@@ -215,6 +216,21 @@ test('S3 call record formats IST 24h time, DD-MM-YYYY date, HH:MM:SS duration, a
   assert.equal(detectAudioExtension('https://cdn.example.com/rec/123', 'audio/ogg; codecs=opus'), 'ogg');
   assert.equal(detectAudioExtension('https://cdn.example.com/rec/123', 'audio/mp4'), 'm4a');
   assert.equal(detectAudioExtension('https://cdn.example.com/rec/123.amr', 'application/octet-stream'), 'amr');
+
+  // Strict S3 format validator catches malformed date/time/duration/phone/filename
+  assert.deepEqual(validateS3CallRecord(rec), { valid: true, issues: [] });
+  assert.deepEqual(validateS3CallRecord({ ...rec, filename: null }), { valid: true, issues: [] });
+  const bad = validateS3CallRecord({
+    name: '',
+    dialer: '123',
+    recipient: '+917894561230',
+    time: '25:99',
+    duration: '2:39',
+    date: '2026-12-27',
+    filename: 'noext',
+  });
+  assert.equal(bad.valid, false);
+  assert.ok(bad.issues.length >= 5);
 });
 
 test('AI JSON response parser handles clean JSON, markdown fences, prose, and invalid text', () => {

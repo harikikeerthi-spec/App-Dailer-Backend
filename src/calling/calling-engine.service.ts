@@ -9,6 +9,7 @@ import {
   OnModuleInit,
 } from '@nestjs/common';
 import { CONFIG } from '../config/env';
+import { AiService } from '../ai/ai.service';
 import { AuditService } from '../audit/audit.service';
 import {
   buildS3CallRecord,
@@ -30,6 +31,7 @@ import {
   CallCategory,
   CallOutcome,
   CampaignStatus,
+  ContactStatus,
   DeviceType,
   StopReason,
 } from '../common/types';
@@ -99,6 +101,7 @@ export class CallingEngineService implements OnModuleInit, OnModuleDestroy {
     private readonly audit: AuditService,
     private readonly webhooks: WebhooksService,
     private readonly s3: S3StorageService,
+    private readonly ai: AiService,
     @Inject(CALLING_PROVIDER) private readonly provider: CallingProvider,
   ) {}
 
@@ -1074,9 +1077,50 @@ export class CallingEngineService implements OnModuleInit, OnModuleDestroy {
     const row = updated.rows[0];
     if (!row) return;
 
-    const contactStatus = nextStatus === 'completed' ? 'answered' : nextStatus;
+    const rawContactStatus: ContactStatus =
+      nextStatus === 'completed' || nextStatus === 'answered'
+        ? 'answered'
+        : nextStatus === 'no_answer' ||
+            nextStatus === 'busy' ||
+            nextStatus === 'failed' ||
+            nextStatus === 'interrupted'
+          ? nextStatus
+          : 'failed';
+
+    // Fetch existing disposition/notes so AI can verify whether the call was truly Answered or Not Answered.
+    const ctMeta = await this.db.query<{ disposition: string | null; notes: string | null }>(
+      'select disposition, notes from contacts where id = $1',
+      [row.contact_id],
+    );
+    const verification = await this.ai.verifyCallOutcome({
+      rawStatus: rawContactStatus,
+      durationSeconds,
+      hangupReason,
+      endedBy,
+      disposition: ctMeta.rows[0]?.disposition ?? null,
+      notes: ctMeta.rows[0]?.notes ?? null,
+    });
+    const contactStatus = verification.verifiedStatus;
+
+    await this.writeCallLog(
+      row.company_id,
+      row.campaign_id,
+      row.contact_id,
+      row.id,
+      'ai.call_verified',
+      'system',
+      {
+        rawStatus: rawContactStatus,
+        verifiedStatus: contactStatus,
+        isAnswered: verification.isAnswered,
+        confidence: verification.confidence,
+        reason: verification.reason,
+        checkedBy: verification.checkedBy,
+      },
+    );
+
     const shouldRetry =
-      (nextStatus === 'no_answer' || nextStatus === 'busy') &&
+      (contactStatus === 'no_answer' || contactStatus === 'busy') &&
       row.attempt_no < row.max_attempts &&
       row.campaign_status === 'running';
 
@@ -1206,15 +1250,33 @@ export class CallingEngineService implements OnModuleInit, OnModuleDestroy {
     const idKey = filename ? filename.replace(/\.[^.]+$/, '') : info.id;
     const metadataKey = await this.s3.uploadCallMetadata(record, idKey);
 
+    // Verify both the JSON record and recording audio safely landed in S3 with non-zero bytes.
+    const metadataCheck = await this.s3.verifyObjectExists(metadataKey);
+    const recordingCheck = recordingUrl
+      ? await this.s3.verifyObjectExists(recordingKey)
+      : null;
+    const auditReport = await this.ai.auditS3Transfer({
+      record,
+      metadataCheck,
+      recordingExpected: Boolean(recordingUrl),
+      recordingCheck,
+    });
+
     await this.writeCallLog(
       info.company_id,
       info.campaign_id,
       info.contact_id,
       info.id,
-      's3.call_record_uploaded',
+      auditReport.status === 'error' ? 'ai.s3_verification_failed' : 'ai.s3_verified',
       'system',
-      { metadataKey, recordingKey, record },
+      { metadataKey, recordingKey, record, metadataCheck, recordingCheck, audit: auditReport },
     );
+
+    if (auditReport.status === 'error') {
+      this.logger.warn(`S3 audit FAILED for attempt ${info.id}: ${auditReport.summary}`);
+    } else {
+      this.logger.log(`S3 audit (${auditReport.status}) for attempt ${info.id}: ${auditReport.summary}`);
+    }
   }
 
   /**
@@ -1272,14 +1334,23 @@ export class CallingEngineService implements OnModuleInit, OnModuleDestroy {
     });
     const metadataKey = await this.s3.uploadCallMetadata(record, filename.replace(/\.[^.]+$/, ''));
 
+    const metadataCheck = await this.s3.verifyObjectExists(metadataKey);
+    const recordingCheck = await this.s3.verifyObjectExists(recordingKey);
+    const auditReport = await this.ai.auditS3Transfer({
+      record,
+      metadataCheck,
+      recordingExpected: true,
+      recordingCheck,
+    });
+
     await this.writeCallLog(
       info.company_id,
       info.campaign_id,
       info.contact_id,
       info.id,
-      's3.recording_uploaded',
+      auditReport.status === 'error' ? 'ai.s3_verification_failed' : 'ai.s3_verified',
       'system',
-      { metadataKey, recordingKey, filename },
+      { metadataKey, recordingKey, filename, metadataCheck, recordingCheck, audit: auditReport },
     );
 
     return { metadataKey, recordingKey, filename };

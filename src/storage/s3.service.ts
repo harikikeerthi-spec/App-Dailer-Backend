@@ -1,11 +1,19 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import { HeadObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import {
   detectAudioExtension,
   generateRecordingFilename,
   S3CallRecord,
 } from '../common/call-record';
 import { CONFIG } from '../config/env';
+
+export interface S3ObjectVerification {
+  key: string | null;
+  exists: boolean;
+  contentLength: number;
+  contentType: string | null;
+  error?: string;
+}
 
 @Injectable()
 export class S3StorageService {
@@ -100,6 +108,40 @@ export class S3StorageService {
       return { key, filename, contentType };
     } finally {
       clearTimeout(timeout);
+    }
+  }
+
+  /**
+   * Verifies that an uploaded JSON record or audio recording actually exists in S3
+   * with non-zero bytes using HeadObjectCommand.
+   */
+  async verifyObjectExists(key: string | null): Promise<S3ObjectVerification> {
+    if (!this.client || !key) {
+      return { key, exists: false, contentLength: 0, contentType: null, error: key ? 'S3 disabled' : 'Missing key' };
+    }
+    try {
+      const head = await this.client.send(
+        new HeadObjectCommand({
+          Bucket: CONFIG.awsS3Bucket,
+          Key: key,
+        }),
+      );
+      const length = Number(head.ContentLength ?? 0);
+      return {
+        key,
+        exists: length > 0,
+        contentLength: length,
+        contentType: head.ContentType ?? null,
+        ...(length > 0 ? {} : { error: 'Object uploaded with 0 bytes' }),
+      };
+    } catch (err) {
+      return {
+        key,
+        exists: false,
+        contentLength: 0,
+        contentType: null,
+        error: err instanceof Error ? err.message : String(err),
+      };
     }
   }
 }

@@ -138,3 +138,52 @@ export function buildS3CallRecord(input: {
     filename: input.filename ?? null,
   };
 }
+
+export interface S3RecordValidationResult {
+  valid: boolean;
+  issues: string[];
+}
+
+/**
+ * Strictly validates that an S3 call record matches the required schema:
+ * name, dialer, recipient, 24h time (HH:mm), duration (HH:MM:SS), date (DD-MM-YYYY), filename (string|null).
+ */
+export function validateS3CallRecord(record: Partial<S3CallRecord>): S3RecordValidationResult {
+  const issues: string[] = [];
+
+  if (!record.name || typeof record.name !== 'string' || !record.name.trim()) {
+    issues.push('name is missing or empty');
+  }
+  if (!record.dialer || typeof record.dialer !== 'string' || !/^\+?\d{7,15}$/.test(record.dialer.trim())) {
+    issues.push(`dialer phone format is invalid (${String(record.dialer ?? '')})`);
+  }
+  if (
+    !record.recipient ||
+    typeof record.recipient !== 'string' ||
+    !/^\+?\d{7,15}$/.test(record.recipient.trim())
+  ) {
+    issues.push(`recipient phone format is invalid (${String(record.recipient ?? '')})`);
+  }
+  if (!record.time || typeof record.time !== 'string' || !/^([01]\d|2[0-3]):[0-5]\d$/.test(record.time)) {
+    issues.push(`time must be 24-hour HH:mm (${String(record.time ?? '')})`);
+  }
+  if (!record.duration || typeof record.duration !== 'string' || !/^\d{2,}:[0-5]\d:[0-5]\d$/.test(record.duration)) {
+    issues.push(`duration must be HH:MM:SS (${String(record.duration ?? '')})`);
+  }
+  if (
+    !record.date ||
+    typeof record.date !== 'string' ||
+    !/^(0[1-9]|[12]\d|3[01])-(0[1-9]|1[0-2])-\d{4}$/.test(record.date)
+  ) {
+    issues.push(`date must be DD-MM-YYYY (${String(record.date ?? '')})`);
+  }
+  if (
+    record.filename !== null &&
+    record.filename !== undefined &&
+    (typeof record.filename !== 'string' || !/^[a-zA-Z0-9._-]+\.[a-z0-9]{2,5}$/i.test(record.filename))
+  ) {
+    issues.push(`filename must include a valid file extension (${String(record.filename)})`);
+  }
+
+  return { valid: issues.length === 0, issues };
+}
