@@ -533,12 +533,21 @@ export class CampaignsController {
       throw new BadRequestException('Recording file exceeds 30 MB limit');
     }
 
+    let decodedFilename = originalFilename;
+    if (originalFilename) {
+      try {
+        decodedFilename = decodeURIComponent(originalFilename);
+      } catch {
+        decodedFilename = originalFilename;
+      }
+    }
+
     return this.engine.attachRecordingBufferToAttempt(
       req.auth.companyId,
       id,
       attemptId,
       buffer,
-      originalFilename,
+      decodedFilename,
       contentType,
     );
   }

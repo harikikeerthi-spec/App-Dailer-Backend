@@ -81,29 +81,53 @@ const MIME_TO_EXT: Record<string, string> = {
 const KNOWN_AUDIO_EXTS = new Set(Object.values(MIME_TO_EXT));
 
 /**
- * Detects the audio file extension from either the recording URL or HTTP Content-Type header.
- * Supports mp3, wav, m4a, aac, ogg, opus, amr, flac, webm, 3gp (falls back to `mp3`).
+ * Detects the audio file extension from either the filename/URL or HTTP Content-Type header.
+ * Prefers a recognized extension from the filename/URL so Android's sometimes-wrong MIME
+ * (e.g. reporting `.m4a` as `audio/mpeg`) never mislabels the stored recording.
  */
 export function detectAudioExtension(sourceUrl?: string | null, contentType?: string | null): string {
+  if (sourceUrl) {
+    let candidate = sourceUrl;
+    try {
+      candidate = new URL(sourceUrl).pathname;
+    } catch {
+      candidate = sourceUrl.split('?')[0];
+    }
+    const match = candidate.match(/\.([a-z0-9]{2,5})$/i);
+    if (match) {
+      const ext = match[1].toLowerCase();
+      if (KNOWN_AUDIO_EXTS.has(ext)) return ext;
+    }
+  }
   if (contentType) {
     const mime = contentType.split(';')[0].trim().toLowerCase();
     if (MIME_TO_EXT[mime]) return MIME_TO_EXT[mime];
   }
   if (sourceUrl) {
-    try {
-      const pathname = new URL(sourceUrl).pathname;
-      const match = pathname.match(/\.([a-z0-9]{2,5})$/i);
-      if (match) {
-        const ext = match[1].toLowerCase();
-        if (KNOWN_AUDIO_EXTS.has(ext)) return ext;
-        if (ext) return ext;
-      }
-    } catch {
-      const match = sourceUrl.split('?')[0].match(/\.([a-z0-9]{2,5})$/i);
-      if (match) return match[1].toLowerCase();
-    }
+    const match = sourceUrl.split('?')[0].match(/\.([a-z0-9]{2,5})$/i);
+    if (match) return match[1].toLowerCase();
   }
   return 'mp3';
+}
+
+const EXT_TO_MIME: Record<string, string> = {
+  mp3: 'audio/mpeg',
+  m4a: 'audio/mp4',
+  wav: 'audio/wav',
+  aac: 'audio/aac',
+  ogg: 'audio/ogg',
+  opus: 'audio/ogg',
+  amr: 'audio/amr',
+  flac: 'audio/flac',
+  webm: 'audio/webm',
+  '3gp': 'audio/3gpp',
+};
+
+export function contentTypeForExtension(ext: string, fallback?: string | null): string {
+  const clean = ext.replace(/^\./, '').toLowerCase();
+  if (EXT_TO_MIME[clean]) return EXT_TO_MIME[clean];
+  if (fallback && fallback.trim()) return fallback.split(';')[0].trim();
+  return 'application/octet-stream';
 }
 
 /**

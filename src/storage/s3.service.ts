@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { HeadObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import {
+  contentTypeForExtension,
   detectAudioExtension,
   generateRecordingFilename,
   S3CallRecord,
@@ -102,8 +103,7 @@ export class S3StorageService {
   ): Promise<{ key: string | null; filename: string; contentType: string }> {
     const ext = detectAudioExtension(originalFilename, contentType);
     const filename = generateRecordingFilename(ext);
-    const safeMime =
-      contentType && contentType.trim() ? contentType.split(';')[0].trim() : 'application/octet-stream';
+    const safeMime = contentTypeForExtension(ext, contentType);
     const key = await this.uploadRecordingBuffer(dateFolder, filename, buffer, safeMime);
     return { key, filename, contentType: safeMime };
   }
